@@ -2128,8 +2128,10 @@
     }
 
     /* ============================================================
-       6. CHROMEBOOK DIRECTE ONLINE MULTIPLAYER ENGINE (HTTPS + MULTI-TAB)
+       6. GITHUB PAGES & CHROMEBOOK ONLINE MULTIPLAYER ENGINE
+       (Hybride: PeerJS WebRTC + automatische HTTPS/SSE Relay + Multi-Tab)
        ============================================================ */
+    const HTTPS_RELAY_BASE = 'https://ntfy.sh';
     let mpPeer = null;
     let mpHostConn = null;
     let mpPeerConns = new Map();
@@ -2154,8 +2156,28 @@
       return false;
     }
 
+    function initLocalBusListeners() {
+      if (!mpBroadcastChannel && typeof window.BroadcastChannel !== 'undefined') {
+        try {
+          mpBroadcastChannel = new window.BroadcastChannel('rento_westland_mp_v1');
+          mpBroadcastChannel.onmessage = ev => {
+            if (ev && ev.data) handleIncomingBusEnvelope(ev.data);
+          };
+        } catch (e) {}
+      }
+    }
+
+    window.addEventListener('storage', ev => {
+      if (ev.key === 'rento_westland_bus_envelope' && ev.newValue) {
+        try {
+          handleIncomingBusEnvelope(JSON.parse(ev.newValue));
+        } catch (e) {}
+      }
+    });
+
     function publishBusPacket(roomCode, payload) {
       if (!roomCode || !payload) return;
+      initLocalBusListeners();
 
       const envelope = {
         msgId: `${myClientUid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -2166,16 +2188,111 @@
       };
       markMsgSeen(envelope.msgId);
 
+      // 1. Directe synchronisatie tussen tabbladen op hetzelfde apparaat
+      if (mpBroadcastChannel) {
+        try { mpBroadcastChannel.postMessage(envelope); } catch (e) {}
+      }
+      try {
+        localStorage.setItem('rento_westland_bus_envelope', JSON.stringify(envelope));
+      } catch (e) {}
+
+      // 2. Direct via PeerJS (snelste route als WebRTC open staat)
+      let sentViaPeer = false;
       if (mpRole === 'host') {
         mpPeerConns.forEach((conn, peerId) => {
           if (conn && conn.open) {
-            try { conn.send(envelope); } catch (e) {}
+            try { conn.send(envelope); sentViaPeer = true; } catch (e) {}
           } else {
             mpPeerConns.delete(peerId);
           }
         });
       } else if (mpRole === 'guest' && mpHostConn && mpHostConn.open) {
-        try { mpHostConn.send(envelope); } catch (e) {}
+        try { mpHostConn.send(envelope); sentViaPeer = true; } catch (e) {}
+      }
+
+      // 3. Altijd ook via HTTPS-relay (werkt gegarandeerd op GitHub Pages & Chromebooks;
+      //    dubbele pakketten worden automatisch gefilterd op envelope.msgId)
+      fetch(`${HTTPS_RELAY_BASE}/rento_wl_room_${roomCode}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain;charset=UTF-8'
+        },
+        body: JSON.stringify(envelope),
+        cache: 'no-store'
+      }).then(res => {
+        if (!res.ok) {
+          mpRelayLastError = `Relay HTTP ${res.status}`;
+          if (!sentViaPeer && mpRole !== 'none') {
+            setOnlineEngineStatus(`🔴 Verzendfout (${res.status})`, false);
+          }
+          return;
+        }
+        mpRelayLastError = '';
+      }).catch(err => {
+        mpRelayLastError = err?.message || 'Netwerkfout';
+        if (!sentViaPeer && mpRole !== 'none') {
+          setOnlineEngineStatus('🔴 Verbinding controleren...', false);
+        }
+      });
+    }
+
+    function startRoomStream(roomCode) {
+      stopRoomStream();
+      initLocalBusListeners();
+      mpLastPollSec = Math.floor(Date.now() / 1000) - 5;
+
+      if (typeof window.EventSource === 'undefined') {
+        mpRelayLastError = 'Browser ondersteunt geen live EventSource-verbinding';
+        return;
+      }
+
+      const streamUrl = `${HTTPS_RELAY_BASE}/rento_wl_room_${roomCode}/json?since=${encodeURIComponent(mpLastPollSec)}`;
+      try {
+        mpEventSource = new EventSource(streamUrl);
+        mpEventSource.onmessage = event => {
+          if (!event || !event.data) return;
+          try {
+            const wrapper = JSON.parse(event.data);
+            if (wrapper && typeof wrapper.time === 'number') {
+              mpLastPollSec = Math.max(mpLastPollSec, wrapper.time);
+            }
+            if (wrapper?.event === 'message' && wrapper.message) {
+              const env = typeof wrapper.message === 'string'
+                ? JSON.parse(wrapper.message)
+                : wrapper.message;
+              handleIncomingBusEnvelope(env);
+            }
+          } catch (e) {}
+        };
+        mpEventSource.onopen = () => {
+          mpRelayLastError = '';
+          if (mpRole !== 'none') {
+            const label = mpRole === 'host'
+              ? `🟢 Kamer ${mpRoomCode} actief`
+              : (guestHasJoinedRoom() ? `🟢 Verbonden met ${mpRoomCode}` : `🟡 Verbinden met ${mpRoomCode}...`);
+            setOnlineEngineStatus(label, true);
+          }
+        };
+        mpEventSource.onerror = () => {
+          mpRelayLastError = 'Live verbinding wordt hersteld';
+          const hasPeer = (mpRole === 'host' && mpPeerConns.size > 0) || (mpRole === 'guest' && mpHostConn && mpHostConn.open);
+          if (!hasPeer && mpRole !== 'none') {
+            setOnlineEngineStatus('🟡 Opnieuw verbinden...', false);
+          }
+        };
+      } catch (err) {
+        mpRelayLastError = err?.message || 'Live relay kon niet starten';
+      }
+    }
+
+    function stopRoomStream() {
+      if (mpPollTimer) {
+        clearInterval(mpPollTimer);
+        mpPollTimer = null;
+      }
+      if (mpEventSource) {
+        try { mpEventSource.close(); } catch (e) {}
+        mpEventSource = null;
       }
     }
 
@@ -2192,6 +2309,7 @@
     }
 
     function destroyPeerSession() {
+      stopRoomStream();
       if (mpJoinRetryTimer) clearInterval(mpJoinRetryTimer);
       if (mpJoinTimeoutTimer) clearTimeout(mpJoinTimeoutTimer);
       mpJoinRetryTimer = null;
@@ -2208,9 +2326,14 @@
       }
       mpGuestLastSeen.clear();
       mpSeenMsgIds.clear();
+      mpRelayLastError = '';
       mpRole = 'none';
       mpRoomCode = '';
       mpLobby = null;
+      const btnCreate = document.getElementById('btn-create-room');
+      const btnJoin = document.getElementById('btn-join-room');
+      if (btnCreate) btnCreate.disabled = false;
+      if (btnJoin) btnJoin.disabled = false;
     }
 
     function initOnlineProfilePickers() {
@@ -2281,10 +2404,6 @@
     }
 
     function createOnlineRoom() {
-      if (typeof Peer === 'undefined') {
-        showToast('PeerJS kon niet laden. Controleer je internetverbinding.', 'rose');
-        return;
-      }
       SoundFX.init();
       destroyPeerSession();
 
@@ -2319,55 +2438,57 @@
         }
       };
 
-      const btnCreate = document.getElementById('btn-create-room');
-      if (btnCreate) btnCreate.disabled = true;
-      setOnlineEngineStatus('🟡 Kamer openen...', true);
+      // Start direct de HTTPS live-stream (werkt altijd op GitHub Pages & Chromebooks)
+      startRoomStream(code);
+      broadcastLobbyState();
+      setOnlineEngineStatus(`🟢 Kamer ${code} actief`, true);
+      renderOnlineLobbyUI();
+      showToast(`Kamer ${code} aangemaakt! Deel de code of link met vrienden.`, 'emerald');
 
-      mpPeer = new Peer('rentowl-' + code, {
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-          ]
-        }
-      });
+      // Open PeerJS op de achtergrond als optionele versnelling (blokkeert nooit de kamer)
+      if (typeof Peer !== 'undefined') {
+        try {
+          mpPeer = new Peer('rentowl-' + code, {
+            config: {
+              iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' }
+              ]
+            }
+          });
 
-      mpPeer.on('open', () => {
-        if (btnCreate) btnCreate.disabled = false;
-        setOnlineEngineStatus(`🟢 Kamer ${code} actief`, true);
-        renderOnlineLobbyUI();
-        showToast(`Kamer ${code} aangemaakt! Deel de code of link met vrienden.`, 'emerald');
-      });
+          mpPeer.on('connection', conn => {
+            if (conn.open) mpPeerConns.set(conn.peer, conn);
+            conn.on('open', () => {
+              mpPeerConns.set(conn.peer, conn);
+            });
+            conn.on('data', data => handleIncomingBusEnvelope(data));
+            conn.on('close', () => {
+              mpPeerConns.delete(conn.peer);
+            });
+          });
 
-      mpPeer.on('connection', conn => {
-        conn.on('open', () => {
-          mpPeerConns.set(conn.peer, conn);
-        });
-        conn.on('data', data => handleIncomingBusEnvelope(data));
-        conn.on('close', () => {
-          mpPeerConns.delete(conn.peer);
-        });
-      });
+          mpPeer.on('disconnected', () => {
+            if (mpRole === 'host' && mpPeer && !mpPeer.destroyed) {
+              try { mpPeer.reconnect(); } catch (e) {}
+            }
+          });
 
-      mpPeer.on('error', err => {
-        if (btnCreate) btnCreate.disabled = false;
-        setOnlineEngineStatus('🔴 Verbindingsfout', false);
-        showToast(`Kamerfout: ${err?.type || err?.message || 'Onbekende fout'}`, 'rose');
-      });
+          mpPeer.on('error', () => {
+            // Stil terugvallen op de HTTPS-relay zodat de kamer actief blijft
+          });
+        } catch (e) {}
+      }
     }
 
     function guestHasJoinedRoom() {
-      return mpRole === 'guest' &&
-        !!mpLobby &&
-        Array.isArray(mpLobby.players) &&
-        mpLobby.players.some(player => player.uid === myClientUid);
+      return mpRole === 'guest' && (
+        (!!mpLobby && Array.isArray(mpLobby.players) && mpLobby.players.some(player => player.uid === myClientUid)) ||
+        (!!state && Array.isArray(state.players) && state.players.some(player => player.uid === myClientUid))
+      );
     }
 
     function joinOnlineRoom() {
-      if (typeof Peer === 'undefined') {
-        showToast('PeerJS kon niet laden. Controleer je internetverbinding.', 'rose');
-        return;
-      }
       const codeInput = document.getElementById('online-join-code');
       const rawCode = (codeInput?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (!/^WL[A-HJ-NP-Z2-9]{6}$/.test(rawCode)) {
@@ -2389,53 +2510,59 @@
       mpRoomCode = rawCode;
       mpLobby = null;
 
-      mpPeer = new Peer(undefined, {
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-          ]
-        }
-      });
+      startRoomStream(rawCode);
 
-      mpPeer.on('open', () => {
-        mpHostConn = mpPeer.connect('rentowl-' + rawCode, { reliable: true });
-        mpHostConn.on('open', () => {
-          publishBusPacket(rawCode, {
-            type: 'JOIN_REQUEST',
-            uid: myClientUid,
-            profile: { ...onlineProfile }
+      const sendJoin = () => {
+        if (mpRole !== 'guest' || mpRoomCode !== rawCode || guestHasJoinedRoom()) return;
+        publishBusPacket(rawCode, {
+          type: 'JOIN_REQUEST',
+          uid: myClientUid,
+          profile: { ...onlineProfile }
+        });
+      };
+
+      // Probeer ook PeerJS als versnelling (faalt stil terug op de HTTPS-relay)
+      if (typeof Peer !== 'undefined') {
+        try {
+          mpPeer = new Peer(undefined, {
+            config: {
+              iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' }
+              ]
+            }
           });
-        });
-        mpHostConn.on('data', data => handleIncomingBusEnvelope(data));
-        mpHostConn.on('close', () => {
-          if (mpRole === 'guest') {
-            showToast('Verbinding met de Host is verbroken.', 'rose');
-            leaveOnlineRoom();
-          }
-        });
-        mpHostConn.on('error', () => {
-          if (btnJoin) btnJoin.disabled = false;
-          setOnlineEngineStatus('🔴 Verbindingsfout', false);
-        });
-      });
 
-      mpPeer.on('error', err => {
-        if (btnJoin) btnJoin.disabled = false;
-        setOnlineEngineStatus('🔴 Kamer niet gevonden', false);
-        showToast(`Kon kamer ${rawCode} niet vinden (${err?.type || 'fout'}). Controleer de code en of de Host online is.`, 'rose');
-        destroyPeerSession();
-      });
+          mpPeer.on('open', () => {
+            if (mpRole !== 'guest' || mpRoomCode !== rawCode) return;
+            mpHostConn = mpPeer.connect('rentowl-' + rawCode, { reliable: true });
+            mpHostConn.on('open', () => sendJoin());
+            mpHostConn.on('data', data => handleIncomingBusEnvelope(data));
+          });
+
+          mpPeer.on('error', () => {
+            // Geen foutmelding: de HTTPS-relay blijft de verbinding afhandelen
+          });
+        } catch (e) {}
+      }
+
+      // Direct aanmelden en elke 3,5 seconde opnieuw proberen tot de host bevestigt
+      sendJoin();
+      mpJoinRetryTimer = setInterval(sendJoin, 3500);
 
       mpJoinTimeoutTimer = setTimeout(() => {
         if (guestHasJoinedRoom()) return;
         if (btnJoin) btnJoin.disabled = false;
         setOnlineEngineStatus('🔴 Geen reactie van host', false);
-        showToast(`Geen reactie van kamer ${rawCode}. Controleer de code en of de host online is.`, 'rose');
+        showToast(
+          mpRelayLastError
+            ? `Verbinden mislukt (${mpRelayLastError}). Controleer internet en kamercode.`
+            : `Geen reactie van kamer ${rawCode}. Controleer de code en of de host online is.`,
+          'rose'
+        );
         destroyPeerSession();
-      }, 15000);
+      }, 25000);
     }
-
     function leaveOnlineRoom() {
       destroyPeerSession();
       setOnlineEngineStatus('🟢 Gereed', true);
